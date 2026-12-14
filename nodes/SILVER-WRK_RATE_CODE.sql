@@ -1,6 +1,5 @@
 @id("38a6b9e9-cd50-4947-9f8e-f91c3049cb51")
 @nodeType("SQL:::SQLWork")
-@tag("teest", "yes", "SILVER")
 
 WITH C AS (
 
