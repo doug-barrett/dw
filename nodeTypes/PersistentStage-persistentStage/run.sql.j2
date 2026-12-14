@@ -1,3 +1,83 @@
+{%- macro sql_outline(sql, is_top_level_only) -%}
+    {%- set scan = namespace(out='', is_spaced=true, skip='', quote='', depth=0, previous='') -%}
+    {%- for ch in sql | upper | list -%}
+        {%- set is_visible = scan.depth == 0 or not is_top_level_only -%}
+        {%- if not scan.skip and not scan.quote and scan.previous not in ['/', '"'] and ch in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$.:@' -%}
+            {%- if is_visible -%}
+                {%- set scan.out = scan.out ~ ch -%}
+                {%- set scan.is_spaced = false -%}
+            {%- endif -%}
+            {%- set scan.previous = ch -%}
+        {%- else -%}
+            {%- set pair = scan.previous ~ ch -%}
+            {%- set has_space = false -%}
+            {%- set text = '' -%}
+            {%- set remembered = ch -%}
+            {%- if scan.skip == 'line' -%}
+                {%- if ch == '\n' -%}{%- set scan.skip = '' -%}{%- endif -%}
+            {%- elif scan.skip -%}
+                {%- if pair == scan.skip -%}
+                    {%- set scan.skip = '' -%}
+                    {%- set remembered = '' -%}
+                {%- endif -%}
+            {%- elif scan.quote == "'" -%}
+                {%- if ch == "'" -%}{%- set scan.quote = '' -%}{%- endif -%}
+            {%- elif scan.quote -%}
+                {%- if ch == '"' -%}{%- set scan.quote = '' -%}{%- endif -%}
+                {%- set text = '_' if ch | trim == '' else ch -%}
+            {%- elif pair in ['--', '//'] -%}
+                {%- set scan.skip = 'line' -%}
+                {%- set has_space = true -%}
+            {%- elif pair in ['/*', '{{', '{%', '{#'] -%}
+                {%- set scan.skip = {'/*': '*/', '{{': '}}', '{%': '%}', '{#': '#}'}[pair] -%}
+                {%- set has_space = true -%}
+                {%- set remembered = '' -%}
+            {%- else -%}
+                {%- if scan.previous == '"' and ch not in ['.', ':'] -%}
+                    {%- set has_space = true -%}
+                {%- endif -%}
+                {%- if scan.previous == '/' and is_visible -%}
+                    {%- set scan.out = scan.out ~ '/' -%}
+                    {%- set scan.is_spaced = false -%}
+                {%- endif -%}
+                {%- if ch == "'" or ch == '"' -%}
+                    {%- set scan.quote = ch -%}
+                    {%- set has_space = true -%}
+                    {%- set text = '"' if ch == '"' else '' -%}
+                {%- elif ch == '(' -%}
+                    {%- set scan.depth = scan.depth + 1 -%}
+                    {%- set has_space = true -%}
+                {%- elif ch == ')' -%}
+                    {%- set scan.depth = [scan.depth - 1, 0] | max -%}
+                    {%- set has_space = true -%}
+                {%- elif ch | trim == '' or ch in ',;=<>+-*|!%^&[]{}~?' -%}
+                    {%- set has_space = true -%}
+                {%- elif ch != '/' -%}
+                    {%- set text = ch -%}
+                {%- endif -%}
+            {%- endif -%}
+            {%- if is_visible -%}
+                {%- if has_space and not scan.is_spaced -%}
+                    {%- set scan.out = scan.out ~ ' ' -%}
+                    {%- set scan.is_spaced = true -%}
+                {%- endif -%}
+                {%- if text -%}
+                    {%- set scan.out = scan.out ~ text -%}
+                    {%- set scan.is_spaced = false -%}
+                {%- endif -%}
+            {%- endif -%}
+            {%- set scan.previous = remembered -%}
+        {%- endif -%}
+    {%- endfor -%}
+    {{- scan.out -}}
+{%- endmacro -%}
+{%- macro source_value(col, is_source_wrapped) -%}
+    {%- if is_source_wrapped -%}
+        "SOURCE_ROWS"."{{ col.name }}"
+    {%- else -%}
+        {{ get_source_transform(col) }}
+    {%- endif -%}
+{%- endmacro -%}
 
 {% set has_business_key = columns | selectattr("isBusinessKey") | list | length > 0 %}
 {% set is_type_2 = columns | selectattr("isChangeTracking") | list | length > 0 %}
@@ -18,9 +98,54 @@
     {% if has_business_key and is_type_2 %}
 
         {% for source in sources %}
+            {% set source_state = namespace(is_wrapped=false, transforms='') %}
+            {% set join_text = source.join | upper %}
+            {% if 'WHERE' in join_text or 'GROUP' in join_text or 'HAVING' in join_text or 'QUALIFY' in join_text or 'ORDER' in join_text %}
+                {% set clauses = ' ' ~ sql_outline(source.join, true) ~ ' ' %}
+                {% if (' WHERE ' in clauses or ' GROUP BY ' in clauses or ' HAVING ' in clauses or ' QUALIFY ' in clauses or ' ORDER BY ' in clauses)
+                    and not (' UNION ' in clauses or ' EXCEPT ' in clauses or ' MINUS ' in clauses or ' INTERSECT ' in clauses) %}
+                    {% for col in source.columns %}
+                        {% if col.transform is string %}
+                            {% set source_state.transforms = source_state.transforms ~ '\n' ~ col.transform %}
+                        {% endif %}
+                        {% if col.hashDetails %}
+                            {% for hashed in col.hashDetails.columns %}
+                                {% set hashed_transform = hashed if hashed is string else hashed.transform %}
+                                {% if hashed_transform is string %}
+                                    {% set source_state.transforms = source_state.transforms ~ '\n' ~ hashed_transform %}
+                                {% endif %}
+                            {% endfor %}
+                        {% endif %}
+                    {% endfor %}
+                    {% set transforms_text = source_state.transforms | upper %}
+                    {% set target_reads = ' ' ~ sql_outline(source_state.transforms, false) if 'DIM.' in transforms_text or 'DIM".' in transforms_text else '' %}
+                    {% set source_state.is_wrapped = not (' DIM.' in target_reads or ' "DIM".' in target_reads) %}
+                {% endif %}
+            {% endif %}
+            {% set is_source_wrapped = source_state.is_wrapped %}
+            {% if is_source_wrapped %}
+                {# Snowflake may evaluate SOURCE_ROWS once per branch, so a QUALIFY or ORDER BY in the Join tab
+                   must order by a unique key, or the branches can pick different rows for one business key. #}
+                {% set source_cte %}
+                WITH "SOURCE_ROWS" AS (
+                    SELECT
+                    {% for col in source.columns if col.isBusinessKey or col.isChangeTracking or not (col.isSurrogateKey or col.isSystemVersion or col.isSystemCurrentFlag) %}
+                        {{ get_source_transform(col) }}
+                        AS "{{ col.name }}"
+                        {%- if not loop.last %}, {% endif %}
+                    {% endfor %}
+                    {{ source.join }}
+                )
+                {% endset %}
+                {% set source_from = 'FROM "SOURCE_ROWS"' %}
+            {% else %}
+                {% set source_cte = '' %}
+                {% set source_from = source.join %}
+            {% endif %}
             {{ stage('MERGE ' + source.name | string) }}
             MERGE INTO {{ ref_no_link(node.location.name, node.name) }} "TGT"
             USING (
+            {{ source_cte }}
             /* New Rows That Don't Exist */
             SELECT
             {% for col in source.columns if not col.isSurrogateKey %}
@@ -29,18 +154,18 @@
                 {% elif col.isSystemCurrentFlag %}
                     'Y'
                 {% else %}
-                   {{ get_source_transform(col) }}
+                   {{ source_value(col, is_source_wrapped) }}
                 {% endif %}
                 AS "{{ col.name }}",
             {% endfor %}
                 'INSERT_INITAL_VERSION_ROWS' AS "DML_OPERATION"
-            {{ source.join }}
+            {{ source_from }}
             LEFT JOIN {{ ref_no_link(node.location.name, node.name) }} "DIM" ON
             {% for col in source.columns if col.isBusinessKey -%}
                 {% if not loop.first %}
                     AND
                 {% endif %}
-                    {{ get_source_transform(col) }} = "DIM"."{{ col.name }}"
+                    {{ source_value(col, is_source_wrapped) }} = "DIM"."{{ col.name }}"
             {% endfor %}
             WHERE
             {% for col in source.columns if col.isBusinessKey -%}
@@ -58,18 +183,18 @@
                 {% elif col.isSystemCurrentFlag %}
                     'Y'
                 {% else %}
-                   {{ get_source_transform(col) }}
+                   {{ source_value(col, is_source_wrapped) }}
                 {% endif %}
                 AS "{{ col.name }}",
             {% endfor %}
                 'INSERT_NEW_VERSION_ROWS' AS "DML_OPERATION"
-            {{ source.join }}
+            {{ source_from }}
             INNER JOIN {{ ref_no_link(node.location.name, node.name) }} "DIM" ON
             {% for col in source.columns if col.isBusinessKey -%}
                 {% if not loop.first %}
                     AND
                 {% endif %}
-                {{ get_source_transform(col) }} = "DIM"."{{ col.name }}"
+                {{ source_value(col, is_source_wrapped) }} = "DIM"."{{ col.name }}"
             {% endfor %}
             WHERE "DIM"."{{ get_value_by_column_attribute("isSystemCurrentFlag") }}" = 'Y'
             {% for col in source.columns if (col.isChangeTracking == true) %}
@@ -78,7 +203,7 @@
                 {% else %}
                     OR
                 {% endif %}
-                ( NVL( CAST({{ get_source_transform(col) }} as STRING), '**NULL**') <> NVL( CAST("DIM"."{{ col.name }}" as STRING), '**NULL**') )
+                ( NVL( CAST({{ source_value(col, is_source_wrapped) }} as STRING), '**NULL**') <> NVL( CAST("DIM"."{{ col.name }}" as STRING), '**NULL**') )
                 {% if loop.last %}
                     )
                 {% endif %}
@@ -98,13 +223,13 @@
                 AS "{{ col.name }}",
             {% endfor -%}
                 'update_expired_version_rows' AS "DML_OPERATION"
-            {{ source.join }}
+            {{ source_from }}
             INNER JOIN {{ ref_no_link(node.location.name, node.name) }} "DIM" ON
             {% for col in source.columns if col.isBusinessKey -%}
                 {% if not loop.first %}
                     AND
                 {% endif %}
-                {{ get_source_transform(col) }} = "DIM"."{{ col.name }}"
+                {{ source_value(col, is_source_wrapped) }} = "DIM"."{{ col.name }}"
             {% endfor %}
             WHERE "DIM"."{{ get_value_by_column_attribute("isSystemCurrentFlag") }}" = 'Y'
             {% for col in source.columns if (col.isChangeTracking == true) %}
@@ -113,7 +238,7 @@
                 {% else %}
                     OR
                 {% endif %}
-                ( NVL( CAST({{ get_source_transform(col) }} as STRING), '**NULL**') <> NVL( CAST("DIM"."{{ col.name }}" as STRING), '**NULL**') )
+                ( NVL( CAST({{ source_value(col, is_source_wrapped) }} as STRING), '**NULL**') <> NVL( CAST("DIM"."{{ col.name }}" as STRING), '**NULL**') )
                 {% if loop.last %}
                     )
                 {% endif %}
@@ -128,18 +253,18 @@
                 {% elif col.isSystemCurrentFlag %}
                     'Y'
                 {% else %}
-                    {{ get_source_transform(col) }}
+                    {{ source_value(col, is_source_wrapped) }}
                 {% endif %}
                 AS "{{ col.name }}",
             {% endfor -%}
                 'UPDATE_NON_TYPE2_ROWS' AS "DML_OPERATION"
-            {{ source.join }}
+            {{ source_from }}
             INNER JOIN {{ ref_no_link(node.location.name, node.name) }} "DIM" ON
             {% for col in source.columns if col.isBusinessKey -%}
                 {% if not loop.first %}
                     AND
                 {% endif %}
-                {{ get_source_transform(col) }} = "DIM"."{{ col.name }}"
+                {{ source_value(col, is_source_wrapped) }} = "DIM"."{{ col.name }}"
             {% endfor %}
             WHERE "DIM"."{{ get_value_by_column_attribute("isSystemCurrentFlag") }}" = 'Y'
             AND (
@@ -147,7 +272,7 @@
                 {% if not loop.first %}
                     AND
                 {% endif %}
-                {{ get_source_transform(col) }} = "DIM"."{{ col.name }}"
+                NVL( CAST({{ source_value(col, is_source_wrapped) }} as STRING), '**NULL**') = NVL( CAST("DIM"."{{ col.name }}" as STRING), '**NULL**')
             {% endfor %} )
             {% for col in source.columns if not (   col.isBusinessKey or
                                                     col.isChangeTracking or
@@ -164,7 +289,7 @@
                 {% if not loop.first %}
                     OR
                 {% endif %}
-                NVL( CAST({{ get_source_transform(col) }} as STRING), '**NULL**') <> NVL( CAST("DIM"."{{ col.name }}" as STRING), '**NULL**')
+                NVL( CAST({{ source_value(col, is_source_wrapped) }} as STRING), '**NULL**') <> NVL( CAST("DIM"."{{ col.name }}" as STRING), '**NULL**')
                 {% if loop.last %}
                     )
                 {% endif %}
